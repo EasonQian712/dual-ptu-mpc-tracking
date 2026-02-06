@@ -45,17 +45,36 @@ System_Final/           # Single-camera system
 
 ```
 Python 3.x
-do-mpc
+do-mpc>=4.0
 CasADi
-OpenCV
-Open3D
-ultralytics (YOLO)
+OpenCV>=4.5
+Open3D>=0.16
+ultralytics (YOLO11)
 numpy
+openvino
 ```
+
+## Model Files
+
+The following depth estimation model files are excluded from the repository due to size limitations:
+
+- `depth_anything_v2_vitb_openvino_metric_fp16.bin` (185 MB)
+- `depth_anything_v2_vits_openvino_metric_fp16.bin`
+- `depth_anything_v2_vits_openvino_metric_fp16_224.bin`
+
+**Download**: Contact the author or check [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) for model files.
+
+Place them in: `System_Final/model/`
 
 ## Usage
 
 See individual script headers for specific configuration and usage instructions.
+
+### Quick Start
+
+1. Calibrate cameras and PTU pivot points
+2. Run `identify_servo_model_left.py` to identify servo kinematics
+3. Choose an MPC variant and run the tracking system
 
 ## License
 
