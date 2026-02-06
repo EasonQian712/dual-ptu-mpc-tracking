@@ -1,6 +1,6 @@
 # Dual PTU Camera Tracking System with MPC
 
-MSc Project by Herjan Barkman
+First system by PhD student Ziyuan Qian
 
 ## Overview
 
