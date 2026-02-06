@@ -1,0 +1,722 @@
+import time
+import sys
+from pathlib import Path
+import numpy as np
+import cv2
+import open3d as o3d
+
+from ultralytics import YOLO
+
+# Add parent directory to path for depth model imports
+script_dir = Path(__file__).parent
+sys.path.insert(0, str(script_dir.parent))  # mpc_control/
+sys.path.insert(0, str(script_dir.parent.parent / "System_Final"))  # System_Final/ for common module
+
+from utils_demo import (
+    open_camera, read_frame,
+    make_aruco_detector, detect_markers, find_marker_pose,
+    connect_to_arduino, request_angles, send_pan_tilt_delta,
+    invert_T, project_point,
+    ArduinoLineBuffer,
+)
+
+# =========================
+# 0) CONFIG
+# =========================
+
+# ---- Arduino / PTU IDs ----
+ARDUINO_IP = "192.168.137.87"
+ARDUINO_PORT = 5000
+PTU_L = 2
+PTU_R = 1
+
+# ---- Cameras ----
+CAM_INDEX_L = 2
+CAM_INDEX_R = 1
+CAM_W, CAM_H = 640, 480
+ARUCO_DICT_NAME = "DICT_ARUCO_ORIGINAL"
+
+# ---- Intrinsics / Distortion ----
+intrL = np.load("left_intrinsics.npz")
+K_L = intrL["K"].astype(np.float64)
+D_L = intrL["dist"].astype(np.float64).reshape(-1)
+
+intrR = np.load("right_intrinsics.npz")
+K_R = intrR["K"].astype(np.float64)
+D_R = intrR["dist"].astype(np.float64).reshape(-1)
+
+# ---- Reference camera poses in WORLD (= marker31 frame) ----
+T_WC_L_REF = np.load("T_WC_L_ref.npy").astype(np.float64)
+T_WC_R_REF = np.load("T_WC_R_ref.npy").astype(np.float64)
+
+# ---- Pivot calibration (per camera) ----
+pC_L = np.load("pivot_pC_L.npy").astype(np.float64).reshape(3,)
+PW_L = np.load("pivot_PW_L.npy").astype(np.float64).reshape(3,)
+
+pC_R = np.load("pivot_pC_R.npy").astype(np.float64).reshape(3,)
+PW_R = np.load("pivot_PW_R.npy").astype(np.float64).reshape(3,)
+
+USE_PIVOT = True  
+
+# ---- Human marker (target for MPC) ----
+HUMAN_MARKER_ID = 7
+HUMAN_MARKER_SIZE_M = 0.10
+
+# ---- World marker (only used optionally at init for depth scale) ----
+WORLD_MARKER_ID = 31
+WORLD_MARKER_SIZE_M = 0.075
+
+# ---- Servo reference angles (must match how you captured T_WC_*_ref) ----
+PAN_REF_L = 120.0
+TILT_REF_L = 0.0
+PAN_REF_R = 45.0
+TILT_REF_R = 15.0
+
+# Signs from your discovered convention
+PAN_SIGN_L  = -1.0
+TILT_SIGN_L = +1.0
+PAN_SIGN_R  = -1.0
+TILT_SIGN_R = +1.0
+
+# Rotation convention
+ROT_AXIS_PAN = "y"
+ROT_AXIS_TILT = "x"
+ROT_ORDER = "pan_then_tilt"
+ROT_SIDE = "right"
+
+# ---- MPC params ----
+CONTROL_PERIOD = 0.25
+MAX_STEP_DEG = 2.0
+CAND = [-1.0, 0.0, +1.0]
+
+# Lock / deadband (optional but recommended)
+CENTER_ENTER_PX = 25.0
+CENTER_EXIT_PX  = 40.0
+VEL_ENTER_MPS   = 0.08
+HOLD_MIN_S      = 0.6
+
+# costs
+W_CENTER = 1.0
+W_BASELINE = 0.0
+W_DIST = 0.0
+W_SMOOTH = 0.05
+D_STAR = 0.8
+THETA_STAR_DEG = 60.0
+OUT_PEN = 1e6
+
+# ---- Reconstruction params ----
+RECON_PERIOD = 1.0          # 重建/融合频率（建议>=0.7s，YOLO+depth很重）
+USE_YOLO_SEG = True
+YOLO_MODEL = "yolo11n-seg.pt"
+YOLO_CONF = 0.7
+YOLO_CLASS = [0]            # person
+
+# Depth model import
+USE_METRIC_DEPTH = False
+if USE_METRIC_DEPTH:
+    from depth_estimation_model2_metric_self16 import DepthEstimationModel
+else:
+    from depth_estimation_model2 import DepthEstimationModel
+
+# Resize for YOLO/depth (可选)
+USE_LOW_RES = False
+W_NEW, H_NEW = (224, 224) if USE_LOW_RES else (448, 448)
+
+# Optional: depth scale factor from world marker at init (scheme3: init-only)
+CALIBRATE_DEPTH_SCALE_AT_INIT = True
+depth_scale_L = 1.0
+depth_scale_R = 1.0
+
+EPS = 1e-6
+
+# =========================
+# 1) ROTATION / POSE MODEL
+# =========================
+def Rx(theta):
+    c, s = np.cos(theta), np.sin(theta)
+    return np.array([[1, 0,  0],
+                     [0, c, -s],
+                     [0, s,  c]], dtype=np.float64)
+
+def Ry(theta):
+    c, s = np.cos(theta), np.sin(theta)
+    return np.array([[ c, 0, s],
+                     [ 0, 1, 0],
+                     [-s, 0, c]], dtype=np.float64)
+
+def Rz(theta):
+    c, s = np.cos(theta), np.sin(theta)
+    return np.array([[c, -s, 0],
+                     [s,  c, 0],
+                     [0,  0, 1]], dtype=np.float64)
+
+def R_axis(axis: str, theta: float):
+    axis = axis.lower()
+    if axis == "x": return Rx(theta)
+    if axis == "y": return Ry(theta)
+    if axis == "z": return Rz(theta)
+    raise ValueError(f"Unknown axis: {axis}")
+
+def compose_rotation(R_ref, d_pan, d_tilt):
+    R_pan = R_axis(ROT_AXIS_PAN, d_pan)
+    R_tilt = R_axis(ROT_AXIS_TILT, d_tilt)
+
+    if ROT_ORDER == "pan_then_tilt":
+        A, B = R_pan, R_tilt
+    else:
+        A, B = R_tilt, R_pan
+
+    if ROT_SIDE == "right":
+        return R_ref @ A @ B
+    else:
+        return A @ B @ R_ref
+
+def T_WC_from_servo(T_WC_ref, pan_deg, tilt_deg,
+                    pan_sign, tilt_sign, pan_ref_deg, tilt_ref_deg,
+                    p_C=None, P_W=None):
+    """
+    Scheme3: runtime T_WC = f(angles) using ref pose + pivot
+    d_pan = pan_sign*(pan-pan_ref), d_tilt similar
+    If pivot: t = P_W - R @ p_C
+    """
+    d_pan  = np.deg2rad(float(pan_sign)  * (float(pan_deg)  - float(pan_ref_deg)))
+    d_tilt = np.deg2rad(float(tilt_sign) * (float(tilt_deg) - float(tilt_ref_deg)))
+
+    R_ref = T_WC_ref[:3, :3]
+    t_ref = T_WC_ref[:3, 3].copy()
+
+    R = compose_rotation(R_ref, d_pan, d_tilt)
+
+    if (p_C is not None) and (P_W is not None):
+        p_C = np.asarray(p_C, dtype=np.float64).reshape(3,)
+        P_W = np.asarray(P_W, dtype=np.float64).reshape(3,)
+        t = P_W - R @ p_C
+    else:
+        t = t_ref
+
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = R
+    T[:3, 3] = t
+    return T
+
+# =========================
+# 2) MPC COSTS
+# =========================
+def angle_between(a, b):
+    a = a / (np.linalg.norm(a) + 1e-9)
+    b = b / (np.linalg.norm(b) + 1e-9)
+    c = float(np.clip(a @ b, -1.0, 1.0))
+    return float(np.arccos(c))
+
+def center_cost(K, dist, img_w, img_h, T_WC, P_h_W):
+    T_CW = invert_T(T_WC)
+    P_c = (T_CW @ np.array([P_h_W[0], P_h_W[1], P_h_W[2], 1.0], dtype=np.float64))[:3]
+    uv = project_point(K, dist, P_c)
+    if uv is None:
+        return OUT_PEN
+    u, v = float(uv[0]), float(uv[1])
+    if u < 0 or u >= img_w or v < 0 or v >= img_h:
+        return OUT_PEN
+    u0, v0 = img_w * 0.5, img_h * 0.5
+    e = np.array([u - u0, v - v0], dtype=np.float64)
+    return float(e @ e)
+
+def marker_pixel_center(corners, ids, target_id):
+    if ids is None or corners is None:
+        return None
+    ids_flat = ids.flatten()
+    for i, mid in enumerate(ids_flat):
+        if int(mid) == int(target_id):
+            pts = corners[i].reshape(-1, 2)
+            return pts.mean(axis=0).astype(np.float64)
+    return None
+
+# =========================
+# 3) RECON HELPERS
+# =========================
+def undistort_and_resize(frame_bgr, K, D, size_new):
+    """undistort to same resolution then resize; also rescale intrinsics accordingly"""
+    h, w = frame_bgr.shape[:2]
+    newK, _ = cv2.getOptimalNewCameraMatrix(K, D, (w, h), 0)
+    und = cv2.undistort(frame_bgr, K, D, None, newK)
+
+    Wn, Hn = size_new
+    sx = Wn / w
+    sy = Hn / h
+
+    K_rs = newK.copy()
+    K_rs[0, 0] *= sx
+    K_rs[1, 1] *= sy
+    K_rs[0, 2] *= sx
+    K_rs[1, 2] *= sy
+
+    und = cv2.resize(und, (Wn, Hn), interpolation=cv2.INTER_LINEAR)
+    return und, K_rs
+
+def pick_best_person_mask(yolo_results):
+    """
+    Return binary mask (uint8 0/255) for best person instance by confidence.
+    """
+    if yolo_results is None:
+        return None
+    if yolo_results.masks is None or yolo_results.boxes is None:
+        return None
+    if len(yolo_results.boxes) == 0:
+        return None
+
+    confs = yolo_results.boxes.conf.detach().cpu().numpy()
+    best_i = int(np.argmax(confs))
+    mask = yolo_results.masks.data[best_i].detach().cpu().numpy().astype(np.uint8) * 255
+    return mask
+
+def depth_to_metric(depth_map, use_metric_depth, scale_factor):
+    """
+    depth_estimator output -> metric approx.
+    If not metric: do inverse then scale.
+    """
+    dm = np.asarray(depth_map, dtype=np.float32)
+    if dm.ndim == 3:
+        dm = cv2.cvtColor(dm, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if not use_metric_depth:
+        dm = 1.0 / (dm + EPS)
+    dm = dm * float(scale_factor)
+    return dm
+
+def pointcloud_from_rgb_depth(rgb_bgr, depth_m, K_rs, mask255=None, depth_trunc=3.0):
+    """
+    Create colored pointcloud in camera coordinates using Open3D RGBD.
+    mask255: uint8 0/255; we set depth to 0 outside mask.
+    """
+    depth_use = depth_m.copy()
+    if mask255 is not None:
+        m = (mask255 > 0)
+        depth_use[~m] = 0.0
+
+    depth_use = np.clip(depth_use, 0.0, depth_trunc).astype(np.float32)
+
+    rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
+
+    o3d_color = o3d.geometry.Image(rgb.astype(np.uint8))
+    o3d_depth = o3d.geometry.Image(depth_use.astype(np.float32))
+
+    intrinsic = o3d.camera.PinholeCameraIntrinsic(
+        width=rgb.shape[1], height=rgb.shape[0],
+        fx=float(K_rs[0, 0]), fy=float(K_rs[1, 1]),
+        cx=float(K_rs[0, 2]), cy=float(K_rs[1, 2])
+    )
+
+    rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+        o3d_color, o3d_depth,
+        depth_scale=1.0,           # depth already in meters
+        depth_trunc=depth_trunc,
+        convert_rgb_to_intensity=False
+    )
+    pcd = o3d.geometry.PointCloud.create_from_rgbd_image(rgbd, intrinsic)
+
+    # Filter out invalid
+    pts = np.asarray(pcd.points)
+    if pts.size == 0:
+        return pcd
+    valid = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 1e-4)
+    pcd = pcd.select_by_index(np.where(valid)[0])
+    return pcd
+
+def try_calibrate_depth_scale_once(depth_estimator, detector, cap, K, D, marker_id, marker_size_m, cam_name="cam"):
+    """
+    Scheme3: optional init-only scale factor using marker31 depth from solvePnP.
+    We do:
+      - capture one frame
+      - detect marker31 -> get tvec.z (meters)
+      - run depth model -> get depth at marker center
+      - scale = z_true / z_pred
+    """
+    frame = read_frame(cap)
+    if frame is None:
+        print(f"[WARN] {cam_name}: cannot read frame for depth scale calibration.")
+        return 1.0
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    corners, ids = detect_markers(gray, detector)
+    rvec, tvec, _ = find_marker_pose(corners, ids, marker_id, K, D, marker_size_m)
+    if tvec is None:
+        print(f"[WARN] {cam_name}: marker{marker_id} not found -> scale=1.0")
+        return 1.0
+
+    # Undistort + resize for depth estimator consistency
+    frame_rs, K_rs = undistort_and_resize(frame, K, D, (W_NEW, H_NEW))
+    depth_raw = depth_estimator.process_frame(frame=frame_rs)
+    depth_m = depth_to_metric(depth_raw, USE_METRIC_DEPTH, 1.0)  # first make relative->(pseudo-metric)
+
+    # marker center in resized image (approx by re-detecting in resized)
+    gray_rs = cv2.cvtColor(frame_rs, cv2.COLOR_BGR2GRAY)
+    c2, id2 = detect_markers(gray_rs, detector)
+    uv = marker_pixel_center(c2, id2, marker_id)
+    if uv is None:
+        print(f"[WARN] {cam_name}: marker center not found in resized -> scale=1.0")
+        return 1.0
+
+    u, v = int(round(uv[0])), int(round(uv[1]))
+    u = int(np.clip(u, 0, depth_m.shape[1]-1))
+    v = int(np.clip(v, 0, depth_m.shape[0]-1))
+    z_pred = float(depth_m[v, u])
+    z_true = float(tvec.reshape(3,)[2])
+
+    if (not np.isfinite(z_pred)) or z_pred < 1e-6:
+        print(f"[WARN] {cam_name}: invalid depth pred -> scale=1.0")
+        return 1.0
+
+    scale = z_true / z_pred
+    scale = float(np.clip(scale, 0.05, 20.0))
+    print(f"[INIT] {cam_name}: depth scale calibrated using marker{marker_id}: z_true={z_true:.3f} z_pred={z_pred:.3f} -> scale={scale:.3f}")
+    return scale
+
+# =========================
+# 4) MAIN
+# =========================
+def main():
+    global depth_scale_L, depth_scale_R
+
+    # Cameras
+    capL = open_camera(CAM_INDEX_L, CAM_W, CAM_H)
+    capR = open_camera(CAM_INDEX_R, CAM_W, CAM_H)
+
+    detector = make_aruco_detector(ARUCO_DICT_NAME)
+
+    # Arduino
+    sock = connect_to_arduino(ARDUINO_IP, ARDUINO_PORT)
+    lb = ArduinoLineBuffer()
+    time.sleep(0.05)
+    # eat boot lines
+    for ln in lb.poll_lines(sock, max_reads=50):
+        print("[BOOT RX]", ln)
+    lb.drain(sock)
+
+    # Read initial frame size
+    fL0 = read_frame(capL)
+    fR0 = read_frame(capR)
+    if fL0 is None or fR0 is None:
+        raise RuntimeError("Cannot read cameras.")
+    hL, wL = fL0.shape[:2]
+    hR, wR = fR0.shape[:2]
+    print(f"[INFO] Left frame={wL}x{hL}, Right frame={wR}x{hR}")
+
+    # Depth + YOLO
+    depth_estimator = DepthEstimationModel()
+    model = YOLO(YOLO_MODEL) if USE_YOLO_SEG else None
+    if model is not None:
+        print(f"[INFO] YOLO loaded: {YOLO_MODEL}")
+
+    # Optional: init-only depth scale (marker31)
+    if CALIBRATE_DEPTH_SCALE_AT_INIT:
+        print("[INIT] Calibrating depth scale using world marker (init-only)...")
+        depth_scale_L = try_calibrate_depth_scale_once(depth_estimator, detector, capL, K_L, D_L,
+                                                       WORLD_MARKER_ID, WORLD_MARKER_SIZE_M, cam_name="LEFT")
+        depth_scale_R = try_calibrate_depth_scale_once(depth_estimator, detector, capR, K_R, D_R,
+                                                       WORLD_MARKER_ID, WORLD_MARKER_SIZE_M, cam_name="RIGHT")
+    else:
+        print("[INIT] Skip depth scale calibration (scale=1).")
+
+    # Open3D visualizer for merged cloud
+    vis = o3d.visualization.Visualizer()
+    vis.create_window("Merged pointcloud (scheme3)", width=960, height=720)
+    opt = vis.get_render_option()
+    opt.background_color = np.array([0, 0, 0])
+    opt.point_size = 2.0
+    geom_added = False
+    pcd_merged = o3d.geometry.PointCloud()
+    vis.add_geometry(o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.2))
+
+    # Angles cache
+    pan1 = tilt1 = pan2 = tilt2 = 0.0
+    try:
+        pan1, tilt1, pan2, tilt2 = request_angles(sock, lb, timeout_s=1.0)
+        print(f"[INFO] Initial angles: pan1={pan1:.1f} tilt1={tilt1:.1f} pan2={pan2:.1f} tilt2={tilt2:.1f}")
+    except Exception as e:
+        print(f"[WARN] Initial angles read failed: {e}")
+
+    # Track target in world (from marker7)
+    P_h_W_prev = None
+    t_prev = time.time()
+
+    # hold / lock
+    hold_center = False
+    hold_until = 0.0
+
+    last_ctrl = 0.0
+    last_recon = 0.0
+    last_ang = 0.0
+
+    theta_star = np.deg2rad(THETA_STAR_DEG)
+
+    print("[INFO] Running. Press 'q' to quit (OpenCV window).")
+    print("[INFO] This is the backup version using update_geometry() method.")
+
+    while True:
+        now = time.time()
+
+        # 1) read frames
+        fL = read_frame(capL)
+        fR = read_frame(capR)
+        if fL is None or fR is None:
+            continue
+
+        # 2) detect marker7 every frame (for smooth overlay)
+        gL = cv2.cvtColor(fL, cv2.COLOR_BGR2GRAY)
+        gR = cv2.cvtColor(fR, cv2.COLOR_BGR2GRAY)
+        cL, idL = detect_markers(gL, detector)
+        cR, idR = detect_markers(gR, detector)
+
+        uvL = marker_pixel_center(cL, idL, HUMAN_MARKER_ID)
+        uvR = marker_pixel_center(cR, idR, HUMAN_MARKER_ID)
+        
+        # Debug: report marker 7 detection status every second
+        if now - last_ctrl >= 1.0:  # Use ctrl timer for periodic reporting
+            has_marker7 = False
+            if idL is not None and HUMAN_MARKER_ID in idL.flatten():
+                has_marker7 = True
+            if idR is not None and HUMAN_MARKER_ID in idR.flatten():
+                has_marker7 = True
+            if not has_marker7:
+                print(f"[INFO] Marker {HUMAN_MARKER_ID} NOT detected. Detected: L={idL.flatten() if idL is not None else None}, R={idR.flatten() if idR is not None else None}")
+
+        # 3) refresh angles at ANG timer (separate from MPC timer)
+        if now - last_ang >= CONTROL_PERIOD:
+            last_ang = now
+            try:
+                pan1, tilt1, pan2, tilt2 = request_angles(sock, lb, timeout_s=0.25)
+            except Exception:
+                pass
+
+        # map L/R ptu angles
+        panL, tiltL = (pan1, tilt1) if PTU_L == 1 else (pan2, tilt2)
+        panR, tiltR = (pan1, tilt1) if PTU_R == 1 else (pan2, tilt2)
+
+        # 4) compute current T_WC for both cameras using scheme3 model
+        T_WC_L = T_WC_from_servo(
+            T_WC_L_REF, panL, tiltL,
+            PAN_SIGN_L, TILT_SIGN_L, PAN_REF_L, TILT_REF_L,
+            p_C=(pC_L if USE_PIVOT else None),
+            P_W=(PW_L if USE_PIVOT else None),
+        )
+        T_WC_R = T_WC_from_servo(
+            T_WC_R_REF, panR, tiltR,
+            PAN_SIGN_R, TILT_SIGN_R, PAN_REF_R, TILT_REF_R,
+            p_C=(pC_R if USE_PIVOT else None),
+            P_W=(PW_R if USE_PIVOT else None),
+        )
+
+        # 5) solvePnP for marker7 in each camera (tvec in camera frame)
+        rvecL, tvecL, _ = find_marker_pose(cL, idL, HUMAN_MARKER_ID, K_L, D_L, HUMAN_MARKER_SIZE_M)
+        rvecR, tvecR, _ = find_marker_pose(cR, idR, HUMAN_MARKER_ID, K_R, D_R, HUMAN_MARKER_SIZE_M)
+
+        okL = (tvecL is not None)
+        okR = (tvecR is not None)
+        
+        # Debug solvePnP results
+        if uvL is not None and not okL:
+            print(f"[WARN] Left: marker7 pixel detected but solvePnP failed")
+        if uvR is not None and not okR:
+            print(f"[WARN] Right: marker7 pixel detected but solvePnP failed")
+
+        if okL:
+            cv2.aruco.drawDetectedMarkers(fL, cL, idL)
+            cv2.drawFrameAxes(fL, K_L, D_L, rvecL, tvecL, HUMAN_MARKER_SIZE_M * 0.5)
+        if okR:
+            cv2.aruco.drawDetectedMarkers(fR, cR, idR)
+            cv2.drawFrameAxes(fR, K_R, D_R, rvecR, tvecR, HUMAN_MARKER_SIZE_M * 0.5)
+
+        # If neither sees marker7, show and continue
+        if (not okL) and (not okR):
+            cv2.putText(fL, "marker7 not found (both)", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            view = np.hstack([fL, fR])
+            cv2.imshow("dual_mpc_scheme3", view)
+            if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                break
+            continue
+
+        # 6) fuse marker7 position into world using current T_WC
+        P_candidates = []
+        if okL:
+            P_h_C_L = tvecL.reshape(3,)
+            P_h_W_L = (T_WC_L @ np.array([P_h_C_L[0], P_h_C_L[1], P_h_C_L[2], 1.0], dtype=np.float64))[:3]
+            P_candidates.append(P_h_W_L)
+        if okR:
+            P_h_C_R = tvecR.reshape(3,)
+            P_h_W_R = (T_WC_R @ np.array([P_h_C_R[0], P_h_C_R[1], P_h_C_R[2], 1.0], dtype=np.float64))[:3]
+            P_candidates.append(P_h_W_R)
+
+        P_h_W = np.mean(np.stack(P_candidates, axis=0), axis=0)
+        
+        print(f"[MPC] Marker7 position in world: {P_h_W}, okL={okL}, okR={okR}")
+
+        # 7) velocity estimate + one-step prediction
+        dt = max(1e-3, now - t_prev)
+        V = np.zeros(3, dtype=np.float64) if P_h_W_prev is None else (P_h_W - P_h_W_prev) / dt
+        P_h_W_pred = P_h_W + V * CONTROL_PERIOD
+        speed = float(np.linalg.norm(V))
+
+        # center error (for lock logic)
+        eL = float(np.linalg.norm(uvL - np.array([wL*0.5, hL*0.5]))) if (uvL is not None) else None
+        eR = float(np.linalg.norm(uvR - np.array([wR*0.5, hR*0.5]))) if (uvR is not None) else None
+        errs = [e for e in [eL, eR] if e is not None]
+        e_center = min(errs) if errs else None
+
+        # 8) CONTROL TIMER: run MPC
+        if now - last_ctrl >= CONTROL_PERIOD:
+            last_ctrl = now
+            
+            print(f"[CONTROL] Entering MPC loop, e_center={e_center}, speed={speed:.3f}")
+
+            # update hold logic
+            if e_center is not None:
+                if hold_center and (e_center > CENTER_EXIT_PX):
+                    hold_center = False
+                if (not hold_center) and (e_center < CENTER_ENTER_PX) and (speed < VEL_ENTER_MPS):
+                    hold_center = True
+                    hold_until = now + HOLD_MIN_S
+
+            if hold_center and (now < hold_until):
+                print(f"[HOLD] Holding position: e={e_center:.1f}px v={speed:.2f}m/s")
+                cv2.putText(fL, f"[HOLD] e={e_center:.1f}px v={speed:.2f}m/s", (10, 60),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+            else:
+                print(f"[MPC] Running optimization...")
+                bestJ = 1e18
+                best = (0.0, 0.0, 0.0, 0.0)
+
+                for aL in CAND:
+                    for bL in CAND:
+                        for aR in CAND:
+                            for bR in CAND:
+                                dpanL = aL * MAX_STEP_DEG
+                                dtiltL = bL * MAX_STEP_DEG
+                                dpanR = aR * MAX_STEP_DEG
+                                dtiltR = bR * MAX_STEP_DEG
+
+                                TnL = T_WC_from_servo(
+                                    T_WC_L_REF, panL + dpanL, tiltL + dtiltL,
+                                    PAN_SIGN_L, TILT_SIGN_L, PAN_REF_L, TILT_REF_L,
+                                    p_C=(pC_L if USE_PIVOT else None),
+                                    P_W=(PW_L if USE_PIVOT else None),
+                                )
+                                TnR = T_WC_from_servo(
+                                    T_WC_R_REF, panR + dpanR, tiltR + dtiltR,
+                                    PAN_SIGN_R, TILT_SIGN_R, PAN_REF_R, TILT_REF_R,
+                                    p_C=(pC_R if USE_PIVOT else None),
+                                    P_W=(PW_R if USE_PIVOT else None),
+                                )
+
+                                # center cost
+                                Jc = 0.0
+                                if okL:
+                                    Jc += center_cost(K_L, D_L, wL, hL, TnL, P_h_W_pred)
+                                if okR:
+                                    Jc += center_cost(K_R, D_R, wR, hR, TnR, P_h_W_pred)
+
+                                # baseline cost (optional)
+                                Jb = 0.0
+                                if okL and okR:
+                                    PcL = TnL[:3, 3]
+                                    PcR = TnR[:3, 3]
+                                    vLw = P_h_W_pred - PcL
+                                    vRw = P_h_W_pred - PcR
+                                    theta = angle_between(vLw, vRw)
+                                    Jb = (theta - theta_star) ** 2
+
+                                # dist cost (optional)
+                                PcL = TnL[:3, 3]
+                                PcR = TnR[:3, 3]
+                                vLw = P_h_W_pred - PcL
+                                vRw = P_h_W_pred - PcR
+                                Jd = (np.linalg.norm(vLw) - D_STAR) ** 2 + (np.linalg.norm(vRw) - D_STAR) ** 2
+
+                                Js = dpanL*dpanL + dtiltL*dtiltL + dpanR*dpanR + dtiltR*dtiltR
+                                J = W_CENTER*Jc + W_BASELINE*Jb + W_DIST*Jd + W_SMOOTH*Js
+
+                                if J < bestJ:
+                                    bestJ = J
+                                    best = (dpanL, dtiltL, dpanR, dtiltR)
+
+                dpanL, dtiltL, dpanR, dtiltR = best                
+                print(f"[CMD] Sending: L({panL:.1f},{tiltL:.1f})->({dpanL:+.1f},{dtiltL:+.1f}) R({panR:.1f},{tiltR:.1f})->({dpanR:+.1f},{dtiltR:+.1f}) J={bestJ:.0f}")
+                # send commands (don't block waiting for replies)
+                send_pan_tilt_delta(sock, lb, PTU_L, dpanL, dtiltL)
+                send_pan_tilt_delta(sock, lb, PTU_R, dpanR, dtiltR)
+                lb.poll_lines(sock, max_reads=2)  # eat a little
+
+                cv2.putText(
+                    fL,
+                    f"L({panL:.1f},{tiltL:.1f})->({dpanL:+.1f},{dtiltL:+.1f}) "
+                    f"R({panR:.1f},{tiltR:.1f})->({dpanR:+.1f},{dtiltR:+.1f}) J={bestJ:.0f}",
+                    (10, hL - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 0), 2
+                )
+
+        # 9) RECON TIMER: build + merge pointclouds in WORLD using scheme3 T_WC
+        if (now - last_recon) >= RECON_PERIOD:
+            last_recon = now
+
+            # LEFT
+            frameL_rs, K_L_rs = undistort_and_resize(fL, K_L, D_L, (W_NEW, H_NEW))
+            maskL = None
+            if model is not None:
+                resL = model(frameL_rs, classes=YOLO_CLASS, imgsz=W_NEW, conf=YOLO_CONF)[0]
+                maskL = pick_best_person_mask(resL)
+
+            depthL_raw = depth_estimator.process_frame(frame=frameL_rs)
+            depthL_m = depth_to_metric(depthL_raw, USE_METRIC_DEPTH, depth_scale_L)
+
+            pcdL = pointcloud_from_rgb_depth(frameL_rs, depthL_m, K_L_rs, mask255=maskL, depth_trunc=3.0)
+            # transform to WORLD (scheme3 pose from current angles)
+            pcdL.transform(T_WC_L)
+
+            # RIGHT
+            frameR_rs, K_R_rs = undistort_and_resize(fR, K_R, D_R, (W_NEW, H_NEW))
+            maskR = None
+            if model is not None:
+                resR = model(frameR_rs, classes=YOLO_CLASS, imgsz=W_NEW, conf=YOLO_CONF)[0]
+                maskR = pick_best_person_mask(resR)
+
+            depthR_raw = depth_estimator.process_frame(frame=frameR_rs)
+            depthR_m = depth_to_metric(depthR_raw, USE_METRIC_DEPTH, depth_scale_R)
+
+            pcdR = pointcloud_from_rgb_depth(frameR_rs, depthR_m, K_R_rs, mask255=maskR, depth_trunc=3.0)
+            pcdR.transform(T_WC_R)
+
+            # Merge + downsample
+            pcd_merged = pcdL + pcdR
+            if len(pcd_merged.points) > 0:
+                pcd_merged = pcd_merged.voxel_down_sample(voxel_size=0.01)
+
+            # Update Open3D window (OLD METHOD: update_geometry)
+            if not geom_added:
+                vis.add_geometry(pcd_merged)
+                geom_added = True
+                vis.reset_view_point(True)
+            else:
+                vis.update_geometry(pcd_merged)
+
+            vis.poll_events()
+            vis.update_renderer()
+
+        # 10) update memory
+        P_h_W_prev = P_h_W
+        t_prev = now
+
+        # show OpenCV
+        view = np.hstack([fL, fR])
+        cv2.imshow("dual_mpc_scheme3", view)
+        if (cv2.waitKey(1) & 0xFF) == ord("q"):
+            break
+
+    # cleanup
+    sock.close()
+    capL.release()
+    capR.release()
+    cv2.destroyAllWindows()
+    vis.destroy_window()
+
+
+if __name__ == "__main__":
+    main()

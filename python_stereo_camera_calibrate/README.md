@@ -1,0 +1,2 @@
+# Stereo python calibrate is an off-the-shelf code part. 
+I did do a slight adjustment somwhere to be able to skip the extrinisc parameter calibration part however. The official github webpage is: https://github.com/TemugeB/python_stereo_camera_calibrate

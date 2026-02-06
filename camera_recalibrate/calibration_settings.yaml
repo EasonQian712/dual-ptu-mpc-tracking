@@ -1,0 +1,11 @@
+camera0: 1 # camera in the black track
+camera1: 2 # camera in the red track
+frame_width: 640
+frame_height: 480
+mono_calibration_frames: 20
+stereo_calibration_frames: 25
+view_resize: 1
+checkerboard_box_size_scale : 0.025 #3.40
+checkerboard_rows: 6
+checkerboard_columns: 9
+cooldown: 80

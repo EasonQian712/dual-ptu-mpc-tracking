@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# Environment
+.env
+venv/
+ENV/
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# Data files (视频、大文件等)
+*.mp4
+*.avi
+*.mov
+*.npz
+*.npy
+*.ply
+*.pt
+*.pth
+*.bin
+*.zip
+*.tar.gz
+*.rar
+
+# Logs and CSV
+*.log
+*.csv
+
+# Camera calibration frames (太多图片)
+frames/
+frames_pair/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
